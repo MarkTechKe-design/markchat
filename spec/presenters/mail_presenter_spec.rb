@@ -135,6 +135,59 @@ RSpec.describe MailPresenter do
       expect(data[:headers]).to be_nil
     end
 
+    describe 'repeated headers' do
+      # The mail gem returns an Array of fields for a repeated header. The presenter reads the topmost copy.
+      let(:mail_with_repeated_headers) do
+        Mail.new(<<~MAIL)
+          From: Sender <sender@example.com>
+          Subject: Forwarded twice
+          X-Original-From: First Original <first.original@example.com>
+          X-Original-From: Second Original <second.original@example.com>
+          X-Original-Sender: first.sender@example.com
+          X-Original-Sender: second.sender@example.com
+          X-Forwarded-For: mailbox@example.com inbox@reply.example.com
+          X-Forwarded-For: alias@example.com mailbox@example.com
+          X-Failed-Recipients: first.failed@example.com
+          X-Failed-Recipients: second.failed@example.com
+          Auto-Submitted: auto-replied
+          Auto-Submitted: no
+
+          Hi
+        MAIL
+      end
+      let(:presenter) { described_class.new(mail_with_repeated_headers) }
+
+      it 'serializes the topmost value of each repeated forwarding header' do
+        expect(presenter.serialized_data[:headers]).to eq(
+          'x-original-from' => 'First Original <first.original@example.com>',
+          'x-original-sender' => 'first.sender@example.com',
+          'x-forwarded-for' => 'mailbox@example.com inbox@reply.example.com'
+        )
+      end
+
+      it 'uses the topmost X-Original-Sender as the original sender' do
+        expect(presenter.original_sender).to eq('first.sender@example.com')
+      end
+
+      it 'uses the topmost X-Forwarded-For as the receiver when To is missing' do
+        expect(presenter.mail_receiver).to eq(['mailbox@example.com inbox@reply.example.com'])
+      end
+
+      it 'treats the mail as bounced when X-Failed-Recipients is repeated' do
+        expect(presenter.bounced?).to be(true)
+      end
+
+      it 'uses the topmost Auto-Submitted to detect auto replies' do
+        expect(presenter.auto_reply?).to be(true)
+      end
+
+      it 'uses the topmost X-Autoreply to detect auto replies' do
+        mail = Mail.new("From: sender@example.com\nX-Autoreply: yes\nX-Autoreply: no\n\nHi")
+
+        expect(described_class.new(mail).auto_reply?).to be(true)
+      end
+    end
+
     it 'give email from in downcased format' do
       expect(decorated_mail.from.first.eql?(mail.from.first.downcase)).to be true
     end
@@ -184,6 +237,53 @@ RSpec.describe MailPresenter do
       expect(decorated_html_mail.text_content[:reply][0..70]).to eq(
         'أنظروا، أنا أحتاجها فقط لتقوم بالتدقيق في مقالتي الشخصية'
       )
+    end
+
+    describe 'body split around an attached file' do
+      def split_mail(mime_type, above:, below:)
+        Mail.new(<<~MAIL)
+          From: Sender <sender@example.com>
+          Subject: Help
+          MIME-Version: 1.0
+          Content-Type: multipart/mixed; boundary="split"
+
+          --split
+          Content-Type: #{mime_type}; charset=utf-8
+
+          #{above}
+          --split
+          Content-Type: text/plain; name="info.txt"
+          Content-Disposition: attachment; filename="info.txt"
+
+          Device info
+          --split
+          Content-Type: #{mime_type}; charset=utf-8
+
+          #{below}
+          --split--
+        MAIL
+      end
+
+      it 'returns the text below the file when the text above it is blank' do
+        presenter = described_class.new(split_mail('text/plain', above: '', below: 'How do I cancel?'))
+
+        expect(presenter.text_content[:reply]).to eq('How do I cancel?')
+        expect(presenter.text_content[:full]).to eq('How do I cancel?')
+        expect(presenter.number_of_attachments).to eq(1)
+      end
+
+      it 'returns the text above and below the file in order' do
+        presenter = described_class.new(split_mail('text/plain', above: 'Hello', below: 'How do I cancel?'))
+
+        expect(presenter.text_content[:reply]).to eq("Hello\nHow do I cancel?")
+      end
+
+      it 'returns the html above and below the file in order' do
+        presenter = described_class.new(split_mail('text/html', above: '<p>Hello</p>', below: '<p>How do I cancel?</p>'))
+
+        expect(presenter.html_content[:full]).to eq("<p>Hello</p>\n<p>How do I cancel?</p>")
+        expect(presenter.html_content[:reply]).to eq("Hello\n\nHow do I cancel?")
+      end
     end
 
     describe '#in_reply_to' do
